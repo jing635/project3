@@ -119,6 +119,7 @@ namespace TcpServer2
                 case MsgId.SaveSettingReq: HandleSaveSetting(session, body); break;
                 case MsgId.MatchReq: HandleMatch(session, body); break;
                 case MsgId.MatchCancelReq: Matchmaker.Cancel(session); break;
+                case MsgId.BattleResultReq: HandleBattleResult(session, body); break;
                 default:
                     Console.WriteLine("未知消息号：" + msgId);
                     break;
@@ -224,6 +225,7 @@ namespace TcpServer2
                 isPlaySound = setting.isPlaySound,
                 music = setting.music,
                 sound = setting.sound,
+                records = DB.LoadBattleRecords(req.username, 20),
                 user_CharacterData = DB.GetUser_CharacterDatas(session)
             });
 
@@ -267,6 +269,38 @@ namespace TcpServer2
                     Console.WriteLine("[离线] " + session.UserName);
                 }
             }
+        }
+
+        // ---------------- 战斗结果 ----------------
+        static void HandleBattleResult(Session session, byte[] body)
+        {
+            BattleResultReq req = new BattleResultReq();
+            req.Read(body);
+
+            Console.WriteLine("[战绩] " + req.myName + " vs " + req.enemyName
+                + " → " + (req.win == 1 ? "胜" : "负") + "（battle " + req.battleId + "）");
+
+            try
+            {
+                // 一次战斗写两条：自己一条、对手一条（对手的 win 反过来）
+                DB.SaveBattleRecord(req.battleId, req.myName,
+                                    req.myCharacter1 + "," + req.myCharacter2,
+                                    req.enemyName,
+                                    req.enemyCharacter1 + "," + req.enemyCharacter2,
+                                    req.win);
+
+                DB.SaveBattleRecord(req.battleId, req.enemyName,
+                                    req.enemyCharacter1 + "," + req.enemyCharacter2,
+                                    req.myName,
+                                    req.myCharacter1 + "," + req.myCharacter2,
+                                    req.win == 1 ? 0 : 1);
+            }
+            catch (Exception e)
+            {
+                Console.WriteLine("[战绩] 写库失败：" + e.Message);
+            }
+
+            session.Send(new BattleResultRes { code = 0, message = "已记录" });
         }
     }
 }

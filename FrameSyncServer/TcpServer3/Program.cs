@@ -112,9 +112,9 @@ namespace TcpServer3
             ChooseCharacterReq req = new ChooseCharacterReq();
             req.Read(body);
 
-            Room room = null;
-            Session other = null;
-            bool isFull = false;
+            Session opponent = null;
+            Room room;
+            bool roomFull = false;
 
             lock (RoomLock)
             {
@@ -125,9 +125,19 @@ namespace TcpServer3
                     Console.WriteLine("[房间 " + req.roomId + "] 创建，随机种子 " + room.Seed);
                 }
 
+                // 同一条连接重复选人（点两次确认）：只更新角色，不重复占位、不重发开局
+                if (room.Players.Contains(session))
+                {
+                    session.CharacterName1 = req.CharacterName1;
+                    session.CharacterName2 = req.CharacterName2;
+                    Console.WriteLine("[房间 " + req.roomId + "] 玩家 " + session.UserId
+                        + " 重新选人：" + req.CharacterName1 + "、" + req.CharacterName2);
+                    return;
+                }
+
                 if (room.IsFull)
                 {
-                    isFull = true;
+                    roomFull = true;
                 }
                 else
                 {
@@ -135,57 +145,35 @@ namespace TcpServer3
                     session.RoomId = req.roomId;
                     session.CharacterName1 = req.CharacterName1;
                     session.CharacterName2 = req.CharacterName2;
-                    session.PlayerIndex = room.Players.Count;
-
+                    session.PlayerIndex = room.Players.Count;   // 先到 = 0（左），后到 = 1（右）
                     room.Players.Add(session);
 
-                    if (room.Players.Count == 2) other = room.Players[0];
+                    if (room.Players.Count == 2) opponent = room.Players[0];
                 }
             }
 
-            if (isFull)
+            if (roomFull)
             {
                 session.Send(new JoinBattleRes { code = 1, message = "房间已满" });
+                Console.WriteLine("[房间 " + req.roomId + "] 已满，拒绝玩家 " + req.userId);
                 return;
             }
 
             session.Send(new JoinBattleRes { code = 0, message = "已进入房间" });
+            Console.WriteLine("[房间 " + req.roomId + "] 玩家 " + req.userId + " 进入，角色 "
+                + req.CharacterName1 + "、" + req.CharacterName2 + "，当前 " + room.Players.Count + " 人");
 
-            Console.WriteLine("[房间 " + req.roomId + "] 玩家 " + req.userId
-                + " 进入，角色 " + req.CharacterName1 + "、" + req.CharacterName2 + "，当前 " + (other == null ? 1 : 2) + " 人");
-
-            if (other == null)
+            if (opponent == null)
             {
-                Console.WriteLine("[房间 " + req.roomId + "] 等待对手...");
-                return;   // 只有一个人，等对手
+                Console.WriteLine("[房间 " + req.roomId + "] 等待对手选人…");
+                return;
             }
 
-            // 两人到齐 → 开局
             Console.WriteLine("[房间 " + req.roomId + "] 双方就位，开始战斗！");
 
-            other.Send(new ChooseCharacterRes
-            {
-                roomId = room.RoomId,
-                playerIndex = 0,
-                CharacterName3 = other.CharacterName1,
-                CharacterName4 = other.CharacterName2,
-                CharacterName1 = session.CharacterName1,
-                CharacterName2 = session.CharacterName2,
-                randomSeed = room.Seed
-            });
-
-
-            session.Send(new ChooseCharacterRes
-            {
-                roomId = room.RoomId,
-                playerIndex = 1,
-                CharacterName3 = other.CharacterName1,
-                CharacterName4 = other.CharacterName2,
-                CharacterName1 = session.CharacterName1,
-                CharacterName2 = session.CharacterName2,
-                randomSeed = room.Seed
-            });
-
+            // 关键：谁的 1/2 就发谁自己的角色，对面固定放 3/4
+            SendStart(opponent, room, session);
+            SendStart(session, room, opponent);
         }
 
         static void LeaveRoom(Session session)
@@ -217,6 +205,24 @@ namespace TcpServer3
                 Console.WriteLine("[房间 " + session.RoomId + "] 对手掉线");
                 other.Send(new EnemyLeftNotify { reason = "对手已离开" });
             }
+        }
+
+        static void SendStart(Session to, Room room, Session enemy)
+        {
+            to.Send(new ChooseCharacterRes
+            {
+                roomId = room.RoomId,
+                playerIndex = to.PlayerIndex,
+                randomSeed = room.Seed,
+                CharacterName1 = to.CharacterName1,
+                CharacterName2 = to.CharacterName2,
+                CharacterName3 = enemy.CharacterName1,
+                CharacterName4 = enemy.CharacterName2
+            });
+
+            Console.WriteLine("[房间 " + room.RoomId + "] → 玩家 " + to.UserId
+                + "（index " + to.PlayerIndex + "） 我方 " + to.CharacterName1 + "/" + to.CharacterName2
+                + " 敌方 " + enemy.CharacterName1 + "/" + enemy.CharacterName2);
         }
     }
 }

@@ -167,6 +167,60 @@ namespace TcpServer2
             }
             return User_CharacterDatas;
         }
+
+        // 写一条战绩。battle_id + username 有唯一索引，
+        // 两个客户端都上报同一场时，第二次会被 ON DUPLICATE KEY 吃掉，不会写重
+        public static void SaveBattleRecord(string battleId, string username, string myCharacters,
+                                            string enemyName, string enemyCharacters, int win)
+        {
+            using (MySqlConnection conn = Open())
+            using (MySqlCommand cmd = new MySqlCommand(
+                "INSERT INTO `battle_record`(battle_id, username, my_characters, enemy_name, enemy_characters, win, battle_time) " +
+                "VALUES(@bid, @u, @mc, @en, @ec, @w, NOW()) " +
+                "ON DUPLICATE KEY UPDATE win = VALUES(win)", conn))
+            {
+                cmd.Parameters.AddWithValue("@bid", battleId);
+                cmd.Parameters.AddWithValue("@u", username);
+                cmd.Parameters.AddWithValue("@mc", myCharacters);
+                cmd.Parameters.AddWithValue("@en", enemyName);
+                cmd.Parameters.AddWithValue("@ec", enemyCharacters);
+                cmd.Parameters.AddWithValue("@w", win);
+
+                cmd.ExecuteNonQuery();
+            }
+        }
+
+        // 读战绩：最近 count 场，新的在前
+        public static List<BattleRecord> LoadBattleRecords(string username, int count)
+        {
+            List<BattleRecord> list = new List<BattleRecord>();
+
+            using (MySqlConnection conn = Open())
+            using (MySqlCommand cmd = new MySqlCommand(
+                "SELECT my_characters, enemy_name, enemy_characters, win, " +
+                "DATE_FORMAT(battle_time, '%Y-%m-%d %H:%i') AS t " +
+                "FROM `battle_record` WHERE username = @u ORDER BY id DESC LIMIT @c", conn))
+            {
+                cmd.Parameters.AddWithValue("@u", username);
+                cmd.Parameters.AddWithValue("@c", count);
+
+                using (MySqlDataReader r = cmd.ExecuteReader())
+                {
+                    while (r.Read())
+                    {
+                        BattleRecord d = new BattleRecord();
+                        d.time = r.GetString("t");
+                        d.myCharacters = r.GetString("my_characters");
+                        d.enemyName = r.GetString("enemy_name");
+                        d.enemyCharacters = r.GetString("enemy_characters");
+                        d.win = r.GetInt32("win");
+                        list.Add(d);
+                    }
+                }
+            }
+
+            return list;
+        }
     }
 
    
