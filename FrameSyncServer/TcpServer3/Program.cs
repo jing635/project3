@@ -35,6 +35,93 @@ namespace TcpServer3
         public List<Session> Players = new List<Session>();
 
         public bool IsFull { get { return Players.Count >= 2; } }
+
+        // ================= 帧同步 =================
+        private const int FrameIntervalMs = 1000 / 30;      // 30fps
+
+        private readonly object frameLock = new object();
+        private int readyMask;                              // bit0 / bit1 = 谁已经进战斗
+        private int nextFrame;                              // 下一帧要发几
+        private int lastTickMs;
+        private readonly Dictionary<int, FrameInput[]> buffered = new Dictionary<int, FrameInput[]>();
+
+        /// <summary>开一局时调一次（SendStart 里）</summary>
+        public void InitFrames()
+        {
+            lock (frameLock)
+            {
+                readyMask = 0;
+                nextFrame = 1;
+                lastTickMs = 0;
+                buffered.Clear();
+            }
+        }
+
+        /// <summary>收到某个玩家对第 req.frame 帧的输入</summary>
+        public void OnFrameInput(Session from, FrameInputReq req)
+        {
+            FrameDataNotify msg = null;
+
+            lock (frameLock)
+            {
+                int idx = from.PlayerIndex;                 // 0 / 1
+                if (idx != 0 && idx != 1) return;
+
+                // 帧号防呆：太旧丢掉，太超前也丢掉
+                if (req.frame < nextFrame - 30 || req.frame > nextFrame + 90) return;
+
+                FrameInput[] slot;
+                if (!buffered.TryGetValue(req.frame, out slot))
+                {
+                    slot = new FrameInput[2];
+                    buffered[req.frame] = slot;
+                }
+                if (slot[idx] == null) slot[idx] = req.input;
+
+                if ((readyMask & (1 << idx)) == 0)
+                {
+                    readyMask |= 1 << idx;
+                    Console.WriteLine("[房间 " + RoomId + "] 玩家 " + idx + " 就位（readyMask=" + readyMask + "）");
+                }
+
+                if (readyMask != 3) return;                 // 还有人没进战斗，先不出帧
+
+                int now = Environment.TickCount;
+                if (lastTickMs == 0) lastTickMs = now;
+                if (now - lastTickMs < FrameIntervalMs) return;
+
+                lastTickMs = now;
+                int f = nextFrame++;
+
+                FrameInput[] cur;
+                if (!buffered.TryGetValue(f, out cur)) cur = new FrameInput[2];
+
+                // 清掉过期帧，防止字典涨
+                List<int> stale = null;
+                foreach (int k in buffered.Keys)
+                {
+                    if (k < f) { if (stale == null) stale = new List<int>(); stale.Add(k); }
+                }
+                if (stale != null) for (int i = 0; i < stale.Count; i++) buffered.Remove(stale[i]);
+
+                msg = new FrameDataNotify { frame = f };
+                for (int i = 0; i < 2; i++)
+                {
+                    FrameInput input = cur[i] != null ? cur[i] : new FrameInput();
+                    input.playerIndex = i;                  // 以后端为准，防作弊
+                    msg.inputs.Add(input);
+                }
+            }
+
+            if (msg != null) SendFrameToAll(msg);
+        }
+
+        private void SendFrameToAll(FrameDataNotify msg)
+        {
+            // ↓ 换成你自己的"拿两个 session"的写法
+            if (P1 != null) P1.Send(msg);
+            if (P2 != null) P2.Send(msg);
+        }
     }
 
     internal class Program
@@ -103,10 +190,22 @@ namespace TcpServer3
             switch (msgId)
             {
                 case MsgId.ChooseCharacterReq: HandleChooseCharacter(session, body); break;
+                case MsgId.FrameInputReq: HandleFrameInput(session, body); break;
                 default: Console.WriteLine("战斗服收到未知消息号：" + msgId); break;
             }
         }
 
+        static void HandleFrameInput(Session session, byte[] body)
+        {
+            FrameInputReq req = new FrameInputReq();
+            req.Read(body);
+
+            // ↓ 你服务器里 session 怎么找到 room 就怎么改
+            Room room = session.Room;
+            if (room == null) return;
+
+            room.OnFrameInput(session, req);
+        }
         static void HandleChooseCharacter(Session session, byte[] body)
         {
             ChooseCharacterReq req = new ChooseCharacterReq();
@@ -219,6 +318,8 @@ namespace TcpServer3
                 CharacterName3 = enemy.CharacterName1,
                 CharacterName4 = enemy.CharacterName2
             });
+
+            InitFrames();
 
             Console.WriteLine("[房间 " + room.RoomId + "] → 玩家 " + to.UserId
                 + "（index " + to.PlayerIndex + "） 我方 " + to.CharacterName1 + "/" + to.CharacterName2
