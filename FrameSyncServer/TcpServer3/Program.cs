@@ -15,10 +15,17 @@ namespace TcpServer3
         public string CharacterName2;
         public int PlayerIndex = -1;
 
+        private readonly object sendLock = new object();
+
         public void Send(BaseMsg msg)
         {
-            try { Socket.Send(Frame.Pack(msg)); }
-            catch (Exception e) { Console.WriteLine("发送失败：" + e.Message); }
+            byte[] data = Frame.Pack(msg);        
+
+            lock (sendLock)
+            {
+                try { Socket.Send(data); }
+                catch (Exception e) { Console.WriteLine("发送失败：" + e.Message); }
+            }
         }
 
         public void Close()
@@ -37,38 +44,43 @@ namespace TcpServer3
         public bool IsFull { get { return Players.Count >= 2; } }
 
         // ================= 帧同步 =================
-        private const int FrameIntervalMs = 1000 / 30;      // 30fps
-
         private readonly object frameLock = new object();
-        private int readyMask;                              // bit0 / bit1 = 谁已经进战斗
-        private int nextFrame;                              // 下一帧要发几
-        private int lastTickMs;
+        private int readyMask;                 // bit0 / bit1 = 谁已经进战斗
+        private int nextFrame;                 // 下一帧要发几
         private readonly Dictionary<int, FrameInput[]> buffered = new Dictionary<int, FrameInput[]>();
 
-        /// <summary>开一局时调一次（SendStart 里）</summary>
+        /// <summary>双方都选完人时调一次</summary>
         public void InitFrames()
         {
             lock (frameLock)
             {
                 readyMask = 0;
                 nextFrame = 1;
-                lastTickMs = 0;
+                buffered.Clear();
+            }
+            Console.WriteLine("[房间 " + RoomId + "] 帧同步就绪，等双方进战斗");
+        }
+
+        /// <summary>有人掉线：停帧</summary>
+        public void ResetReady()
+        {
+            lock (frameLock)
+            {
+                readyMask = 0;
                 buffered.Clear();
             }
         }
 
-        /// <summary>收到某个玩家对第 req.frame 帧的输入</summary>
+        /// <summary>只负责存输入，不推进帧</summary>
         public void OnFrameInput(Session from, FrameInputReq req)
         {
-            FrameDataNotify msg = null;
-
             lock (frameLock)
             {
-                int idx = from.PlayerIndex;                 // 0 / 1
+                int idx = from.PlayerIndex;
                 if (idx != 0 && idx != 1) return;
 
                 // 帧号防呆：太旧丢掉，太超前也丢掉
-                if (req.frame < nextFrame - 30 || req.frame > nextFrame + 90) return;
+                if (req.frame < nextFrame - 10 || req.frame > nextFrame + 120) return;
 
                 FrameInput[] slot;
                 if (!buffered.TryGetValue(req.frame, out slot))
@@ -81,22 +93,28 @@ namespace TcpServer3
                 if ((readyMask & (1 << idx)) == 0)
                 {
                     readyMask |= 1 << idx;
-                    Console.WriteLine("[房间 " + RoomId + "] 玩家 " + idx + " 就位（readyMask=" + readyMask + "）");
+                    Console.WriteLine("[房间 " + RoomId + "] 玩家 " + idx
+                        + " 进入战斗（readyMask=" + readyMask + "）");
                 }
+            }
+        }
 
-                if (readyMask != 3) return;                 // 还有人没进战斗，先不出帧
+        /// <summary>全局帧循环每 1/30 秒调一次：出下一帧，有输入就带，没到补空</summary>
+        public void EmitFrame()
+        {
+            FrameDataNotify msg;
 
-                int now = Environment.TickCount;
-                if (lastTickMs == 0) lastTickMs = now;
-                if (now - lastTickMs < FrameIntervalMs) return;
+            lock (frameLock)
+            {
+                if (readyMask != 3) return;         // 还有人没进战斗
 
-                lastTickMs = now;
                 int f = nextFrame++;
 
                 FrameInput[] cur;
                 if (!buffered.TryGetValue(f, out cur)) cur = new FrameInput[2];
+                buffered.Remove(f);
 
-                // 清掉过期帧，防止字典涨
+                // 清掉比这一帧更旧的（对方一直没交的），防止字典涨
                 List<int> stale = null;
                 foreach (int k in buffered.Keys)
                 {
@@ -108,19 +126,23 @@ namespace TcpServer3
                 for (int i = 0; i < 2; i++)
                 {
                     FrameInput input = cur[i] != null ? cur[i] : new FrameInput();
-                    input.playerIndex = i;                  // 以后端为准，防作弊
+                    input.playerIndex = i;              // 以后端为准
                     msg.inputs.Add(input);
                 }
             }
 
-            if (msg != null) SendFrameToAll(msg);
+            SendFrameToAll(msg);
         }
 
         private void SendFrameToAll(FrameDataNotify msg)
         {
-            // ↓ 换成你自己的"拿两个 session"的写法
-            if (P1 != null) P1.Send(msg);
-            if (P2 != null) P2.Send(msg);
+            // 快照一份，避免别的线程正在改 Players
+            Session[] list;
+            try { list = Players.ToArray(); }
+            catch { return; }
+
+            for (int i = 0; i < list.Length; i++)
+                if (list[i] != null) list[i].Send(msg);
         }
     }
 
@@ -138,6 +160,10 @@ namespace TcpServer3
             listener.Bind(new IPEndPoint(IPAddress.Any, Port));
             listener.Listen(100);
 
+            Thread frameThread = new Thread(FrameLoop);
+            frameThread.IsBackground = true;
+            frameThread.Start();
+
             Console.WriteLine("战斗服务器已启动，端口 " + Port + "，等待连接...");
 
             while (true)
@@ -149,6 +175,24 @@ namespace TcpServer3
                 Thread t = new Thread(() => HandleClient(session));
                 t.IsBackground = true;
                 t.Start();
+            }
+        }
+
+        /// <summary>全局帧循环：30Hz 给所有房间出帧</summary>
+        static void FrameLoop()
+        {
+            while (true)
+            {
+                Thread.Sleep(1000 / 30);
+
+                Room[] snapshot;
+                lock (RoomLock) snapshot = new List<Room>(Rooms.Values).ToArray();
+
+                for (int i = 0; i < snapshot.Length; i++)
+                {
+                    try { snapshot[i].EmitFrame(); }
+                    catch (Exception e) { Console.WriteLine("[帧循环] 出错：" + e.Message); }
+                }
             }
         }
 
@@ -200,9 +244,12 @@ namespace TcpServer3
             FrameInputReq req = new FrameInputReq();
             req.Read(body);
 
-            // ↓ 你服务器里 session 怎么找到 room 就怎么改
-            Room room = session.Room;
-            if (room == null) return;
+            Room room;
+            lock (RoomLock)
+            {
+                if (session.RoomId == 0) return;
+                if (!Rooms.TryGetValue(session.RoomId, out room)) return;
+            }
 
             room.OnFrameInput(session, req);
         }
@@ -270,6 +317,8 @@ namespace TcpServer3
 
             Console.WriteLine("[房间 " + req.roomId + "] 双方就位，开始战斗！");
 
+            room.InitFrames();
+
             // 关键：谁的 1/2 就发谁自己的角色，对面固定放 3/4
             SendStart(opponent, room, session);
             SendStart(session, room, opponent);
@@ -287,6 +336,7 @@ namespace TcpServer3
                 if (Rooms.TryGetValue(session.RoomId, out room))
                 {
                     room.Players.Remove(session);
+                    room.ResetReady();
 
                     if (room.Players.Count == 0)
                     {
@@ -318,8 +368,6 @@ namespace TcpServer3
                 CharacterName3 = enemy.CharacterName1,
                 CharacterName4 = enemy.CharacterName2
             });
-
-            InitFrames();
 
             Console.WriteLine("[房间 " + room.RoomId + "] → 玩家 " + to.UserId
                 + "（index " + to.PlayerIndex + "） 我方 " + to.CharacterName1 + "/" + to.CharacterName2
