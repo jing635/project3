@@ -300,7 +300,18 @@ namespace TcpServer2
                 Console.WriteLine("[战绩] 写库失败：" + e.Message);
             }
 
-            session.Send(new BattleResultRes { code = 0, message = "已记录" });
+            List<BattleRecord> records;
+            try
+            {
+                records = DB.LoadBattleRecords(req.myName, 20);
+            }
+            catch (Exception e)
+            {
+                Console.WriteLine("[战绩] 读取失败：" + e.Message);
+                records = new List<BattleRecord>();
+            }
+
+            session.Send(new BattleResultRes { code = 0, message = "已记录", records = records });
         }
     }
 }
