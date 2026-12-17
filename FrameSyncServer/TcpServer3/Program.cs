@@ -43,6 +43,10 @@ namespace TcpServer3
 
         public bool IsFull { get { return Players.Count >= 2; } }
 
+        // ================= 加载进度 =================
+        private readonly int[] loadingProgress = new int[2];
+        private readonly object progressLock = new object();
+
         // ================= 帧同步 =================
         private readonly object frameLock = new object();
         private int readyMask;                 // bit0 / bit1 = 谁已经进战斗
@@ -57,6 +61,12 @@ namespace TcpServer3
                 readyMask = 0;
                 nextFrame = 1;
                 buffered.Clear();
+            }
+
+            lock (progressLock)          // ← 新增
+            {
+                loadingProgress[0] = 0;
+                loadingProgress[1] = 0;
             }
             Console.WriteLine("[房间 " + RoomId + "] 帧同步就绪，等双方进战斗");
         }
@@ -141,6 +151,35 @@ namespace TcpServer3
             try { list = Players.ToArray(); }
             catch { return; }
 
+            for (int i = 0; i < list.Length; i++)
+                if (list[i] != null) list[i].Send(msg);
+        }
+
+        public void OnLoadingProgress(Session from, int progress)
+        {
+            int idx = from.PlayerIndex;
+            if (idx != 0 && idx != 1) return;
+
+            if (progress < 0) progress = 0;
+            if (progress > 100) progress = 100;
+
+            Session[] list;
+            LoadingProgressRes msg;
+
+            lock (progressLock)
+            {
+                loadingProgress[idx] = progress;
+
+                msg = new LoadingProgressRes
+                {
+                    leftProgress = loadingProgress[0],
+                    rightProgress = loadingProgress[1]
+                };
+
+                list = Players.ToArray();
+            }
+
+            // 每次都把"两边最新进度"推给双方，谁变了谁就用得上
             for (int i = 0; i < list.Length; i++)
                 if (list[i] != null) list[i].Send(msg);
         }
@@ -235,6 +274,7 @@ namespace TcpServer3
             {
                 case MsgId.ChooseCharacterReq: HandleChooseCharacter(session, body); break;
                 case MsgId.FrameInputReq: HandleFrameInput(session, body); break;
+                case MsgId.LoadingProgressReq: HandleLoadingProgress(session, body); break;
                 default: Console.WriteLine("战斗服收到未知消息号：" + msgId); break;
             }
         }
@@ -253,6 +293,22 @@ namespace TcpServer3
 
             room.OnFrameInput(session, req);
         }
+
+        static void HandleLoadingProgress(Session session, byte[] body)
+        {
+            LoadingProgressReq req = new LoadingProgressReq();
+            req.Read(body);
+
+            Room room;
+            lock (RoomLock)
+            {
+                if (session.RoomId == 0) return;
+                if (!Rooms.TryGetValue(session.RoomId, out room)) return;
+            }
+
+            room.OnLoadingProgress(session, req.progress);
+        }
+
         static void HandleChooseCharacter(Session session, byte[] body)
         {
             ChooseCharacterReq req = new ChooseCharacterReq();
