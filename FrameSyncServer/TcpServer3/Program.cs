@@ -39,9 +39,32 @@ namespace TcpServer3
     {
         public int RoomId;
         public int Seed;
-        public List<Session> Players = new List<Session>();
+        private readonly List<Session> Players = new List<Session>();
+        private readonly object playerLock = new object();
 
-        public bool IsFull { get { return Players.Count >= 2; } }
+        public int PlayerCount { get { lock (playerLock) return Players.Count; } }
+        public bool IsFull { get { lock (playerLock) return Players.Count >= 2; } }
+        public bool Contains(Session s) { lock (playerLock) return Players.Contains(s); }
+        public Session[] SnapshotPlayers() { lock (playerLock) return Players.ToArray(); }
+
+        /// <summary>加入房间；返回分配到的 PlayerIndex，已满返回 -1</summary>
+        public int AddPlayer(Session s)
+        {
+            lock (playerLock)
+            {
+                if (Players.Count >= 2) return -1;
+                s.PlayerIndex = Players.Count;
+                Players.Add(s);
+                return s.PlayerIndex;
+            }
+        }
+
+        public void RemovePlayer(Session s) { lock (playerLock) Players.Remove(s); }
+
+        public Session FirstPlayer
+        {
+            get { lock (playerLock) return Players.Count > 0 ? Players[0] : null; }
+        }
 
         // ================= 加载进度 =================
         private readonly int[] loadingProgress = new int[2];
@@ -56,6 +79,8 @@ namespace TcpServer3
         /// <summary>双方都选完人时调一次</summary>
         public void InitFrames()
         {
+            roundReadyMask = 0;
+
             lock (frameLock)
             {
                 readyMask = 0;
@@ -74,6 +99,8 @@ namespace TcpServer3
         /// <summary>有人掉线：停帧</summary>
         public void ResetReady()
         {
+            roundReadyMask = 0;
+
             lock (frameLock)
             {
                 readyMask = 0;
@@ -148,7 +175,7 @@ namespace TcpServer3
         {
             // 快照一份，避免别的线程正在改 Players
             Session[] list;
-            try { list = Players.ToArray(); }
+            try { list = SnapshotPlayers(); }
             catch { return; }
 
             for (int i = 0; i < list.Length; i++)
@@ -176,10 +203,47 @@ namespace TcpServer3
                     rightProgress = loadingProgress[1]
                 };
 
-                list = Players.ToArray();
+                list = SnapshotPlayers();
             }
 
             // 每次都把"两边最新进度"推给双方，谁变了谁就用得上
+            for (int i = 0; i < list.Length; i++)
+                if (list[i] != null) list[i].Send(msg);
+        }
+
+        // ================= 回合边界（服务端裁决） =================
+        private int roundReadyMask;
+
+        /// <summary>某个玩家"本轮加载完了"。两边都到 → 停帧、清进度、广播本轮起始帧</summary>
+        public void OnRoundReady(Session from)
+        {
+            int startFrame;
+
+            lock (frameLock)
+            {
+                int idx = from.PlayerIndex;
+                if (idx != 0 && idx != 1) return;
+                if ((roundReadyMask & (1 << idx)) != 0) return;   // 同一个人重复报，忽略
+
+                roundReadyMask |= 1 << idx;
+                if (roundReadyMask != 3) return;
+
+                roundReadyMask = 0;
+                readyMask = 0;              // 停帧，等两边按新的起始帧重新交输入
+                buffered.Clear();
+                startFrame = nextFrame;     // 这一帧就是本轮的第一帧（帧号保持连续，不归零）
+
+                lock (progressLock)
+                {
+                    loadingProgress[0] = 0;
+                    loadingProgress[1] = 0;
+                }
+            }
+
+            Console.WriteLine("[房间 " + RoomId + "] 双方就绪，本轮从第 " + startFrame + " 帧开始");
+
+            Session[] list = SnapshotPlayers();
+            RoundStartNotify msg = new RoundStartNotify { frame = startFrame };
             for (int i = 0; i < list.Length; i++)
                 if (list[i] != null) list[i].Send(msg);
         }
@@ -275,8 +339,22 @@ namespace TcpServer3
                 case MsgId.ChooseCharacterReq: HandleChooseCharacter(session, body); break;
                 case MsgId.FrameInputReq: HandleFrameInput(session, body); break;
                 case MsgId.LoadingProgressReq: HandleLoadingProgress(session, body); break;
+                case MsgId.RoundStartReq: HandleRoundStart(session); break;
                 default: Console.WriteLine("战斗服收到未知消息号：" + msgId); break;
             }
+        }
+        
+        static void HandleRoundStart(Session session)
+        {
+            Room room;
+            lock (RoomLock)
+            {
+                if (session.RoomId == 0) return;
+                if (!Rooms.TryGetValue(session.RoomId, out room)) return;
+            }
+            if (session.PlayerIndex < 0) return;
+
+            room.OnRoundReady(session);
         }
 
         static void HandleFrameInput(Session session, byte[] body)
@@ -328,7 +406,7 @@ namespace TcpServer3
                 }
 
                 // 同一条连接重复选人（点两次确认）：只更新角色，不重复占位、不重发开局
-                if (room.Players.Contains(session))
+                if (room.Contains(session))
                 {
                     session.CharacterName1 = req.CharacterName1;
                     session.CharacterName2 = req.CharacterName2;
@@ -347,10 +425,9 @@ namespace TcpServer3
                     session.RoomId = req.roomId;
                     session.CharacterName1 = req.CharacterName1;
                     session.CharacterName2 = req.CharacterName2;
-                    session.PlayerIndex = room.Players.Count;   // 先到 = 0（左），后到 = 1（右）
-                    room.Players.Add(session);
+                    if (room.AddPlayer(session) < 0) { roomFull = true; }
 
-                    if (room.Players.Count == 2) opponent = room.Players[0];
+                    if (room.PlayerCount == 2) opponent = room.FirstPlayer;
                 }
             }
 
@@ -363,7 +440,7 @@ namespace TcpServer3
 
             session.Send(new JoinBattleRes { code = 0, message = "已进入房间" });
             Console.WriteLine("[房间 " + req.roomId + "] 玩家 " + req.userId + " 进入，角色 "
-                + req.CharacterName1 + "、" + req.CharacterName2 + "，当前 " + room.Players.Count + " 人");
+                + req.CharacterName1 + "、" + req.CharacterName2 + "，当前 " + room.PlayerCount + " 人");
 
             if (opponent == null)
             {
@@ -391,17 +468,17 @@ namespace TcpServer3
                 Room room;
                 if (Rooms.TryGetValue(session.RoomId, out room))
                 {
-                    room.Players.Remove(session);
+                    room.RemovePlayer(session);
                     room.ResetReady();
 
-                    if (room.Players.Count == 0)
+                    if (room.PlayerCount == 0)
                     {
                         Rooms.Remove(session.RoomId);
                         Console.WriteLine("[房间 " + session.RoomId + "] 已解散");
                         return;
                     }
 
-                    other = room.Players[0];
+                    other = room.FirstPlayer;
                 }
             }
 
