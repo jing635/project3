@@ -1,5 +1,7 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
@@ -15,21 +17,54 @@ namespace TcpServer3
         public string CharacterName2;
         public int PlayerIndex = -1;
 
-        private readonly object sendLock = new object();
+        // 积压上限：512 帧 ≈ 17 秒。超了说明这个客户端已经废了
+        private readonly BlockingCollection<byte[]> sendQueue =
+            new BlockingCollection<byte[]>(new ConcurrentQueue<byte[]>(), 512);
 
+        private Thread writer;
+
+        public void Start()
+        {
+            writer = new Thread(WriteLoop) { IsBackground = true };
+            writer.Start();
+        }
+
+        /// <summary>只入队，永不阻塞调用方（帧线程调这个）</summary>
         public void Send(BaseMsg msg)
         {
-            byte[] data = Frame.Pack(msg);        
+            byte[] data;
+            try { data = Frame.Pack(msg); }
+            catch { return; }
 
-            lock (sendLock)
+            if (!sendQueue.TryAdd(data))
             {
-                try { Socket.Send(data); }
-                catch (Exception e) { Console.WriteLine("发送失败：" + e.Message); }
+                Console.WriteLine("发送队列积压超过 512 包，断开 " + UserId);
+                Close();
             }
+        }
+
+        private void WriteLoop()
+        {
+            try
+            {
+                foreach (byte[] data in sendQueue.GetConsumingEnumerable())
+                {
+                    int off = 0;
+                    while (off < data.Length)
+                    {
+                        int n = Socket.Send(data, off, data.Length - off, SocketFlags.None);
+                        if (n <= 0) return;
+                        off += n;
+                    }
+                }
+            }
+            catch { }
+            finally { Close(); }
         }
 
         public void Close()
         {
+            try { sendQueue.CompleteAdding(); } catch { }
             try { Socket.Shutdown(SocketShutdown.Both); } catch { }
             try { Socket.Close(); } catch { }
         }
@@ -41,6 +76,8 @@ namespace TcpServer3
         public int Seed;
         private readonly List<Session> Players = new List<Session>();
         private readonly object playerLock = new object();
+
+        public DateTime LastActive = DateTime.UtcNow;
 
         public int PlayerCount { get { lock (playerLock) return Players.Count; } }
         public bool IsFull { get { lock (playerLock) return Players.Count >= 2; } }
@@ -98,11 +135,10 @@ namespace TcpServer3
 
         /// <summary>有人掉线：停帧</summary>
         public void ResetReady()
-        {
-            roundReadyMask = 0;
-
+        { 
             lock (frameLock)
             {
+                roundReadyMask = 0;
                 readyMask = 0;
                 buffered.Clear();
             }
@@ -113,6 +149,7 @@ namespace TcpServer3
         {
             lock (frameLock)
             {
+                LastActive = DateTime.UtcNow;
                 int idx = from.PlayerIndex;
                 if (idx != 0 && idx != 1) return;
 
@@ -184,6 +221,7 @@ namespace TcpServer3
 
         public void OnLoadingProgress(Session from, int progress)
         {
+            LastActive = DateTime.UtcNow;
             int idx = from.PlayerIndex;
             if (idx != 0 && idx != 1) return;
 
@@ -221,6 +259,7 @@ namespace TcpServer3
 
             lock (frameLock)
             {
+                LastActive = DateTime.UtcNow;
                 int idx = from.PlayerIndex;
                 if (idx != 0 && idx != 1) return;
                 if ((roundReadyMask & (1 << idx)) != 0) return;   // 同一个人重复报，忽略
@@ -275,6 +314,7 @@ namespace TcpServer3
                 client.NoDelay = true;
 
                 Session session = new Session { Socket = client };
+                session.Start();
                 Thread t = new Thread(() => HandleClient(session));
                 t.IsBackground = true;
                 t.Start();
@@ -284,17 +324,48 @@ namespace TcpServer3
         /// <summary>全局帧循环：30Hz 给所有房间出帧</summary>
         static void FrameLoop()
         {
+            var sw = Stopwatch.StartNew();
+            double nextMs = 0;
+            int tick = 0;
+
             while (true)
             {
-                Thread.Sleep(1000 / 30);
+                nextMs += 1000.0 / 30;
+                double wait = nextMs - sw.Elapsed.TotalMilliseconds;
+                if (wait > 1) Thread.Sleep((int)wait);
+                else if (wait < -200) nextMs = sw.Elapsed.TotalMilliseconds;   // 落后太多，重对齐
 
-                Room[] snapshot;
-                lock (RoomLock) snapshot = new List<Room>(Rooms.Values).ToArray();
+                tick++;
+                
+                if (tick % 30 == 0) SweepRooms();
+            }
+        }
 
-                for (int i = 0; i < snapshot.Length; i++)
+        static void SweepRooms()
+        {
+            List<int> dead = null;
+
+            lock (RoomLock)
+            {
+                foreach (KeyValuePair<int, Room> kv in Rooms)
                 {
-                    try { snapshot[i].EmitFrame(); }
-                    catch (Exception e) { Console.WriteLine("[帧循环] 出错：" + e.Message); }
+                    bool empty = kv.Value.PlayerCount == 0;
+                    bool idle = (DateTime.UtcNow - kv.Value.LastActive).TotalSeconds > 120;
+
+                    if (empty || idle)
+                    {
+                        if (dead == null) dead = new List<int>();
+                        dead.Add(kv.Key);
+                    }
+                }
+
+                if (dead != null)
+                {
+                    for (int i = 0; i < dead.Count; i++)
+                    {
+                        Rooms.Remove(dead[i]);
+                        Console.WriteLine("[房间 " + dead[i] + "] 空闲回收");
+                    }
                 }
             }
         }
@@ -308,16 +379,30 @@ namespace TcpServer3
             {
                 while (true)
                 {
+                    if (len >= buffer.Length)
+                    {
+                        Console.WriteLine("单条消息超过缓冲区，断开连接");
+                        break;
+                    }
+
                     int n = session.Socket.Receive(buffer, len, buffer.Length - len, SocketFlags.None);
                     if (n <= 0) break;
                     len += n;
 
                     int msgId;
                     byte[] body;
-                    while (Frame.TryUnpack(buffer, ref len, out msgId, out body))
+                    bool fatal = false;
+
+                    while (Frame.TryUnpack(buffer, ref len, out msgId, out body, out fatal))
                     {
                         try { HandleMessage(session, msgId, body); }
                         catch (Exception e) { Console.WriteLine("处理消息出错：" + e.Message); }
+                    }
+
+                    if (fatal)
+                    {
+                        Console.WriteLine("收到非法包长度，断开连接：" + session.UserId);
+                        break;
                     }
                 }
             }
