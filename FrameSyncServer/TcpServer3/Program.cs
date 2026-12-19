@@ -79,10 +79,10 @@ namespace TcpServer3
         /// <summary>双方都选完人时调一次</summary>
         public void InitFrames()
         {
-            roundReadyMask = 0;
 
             lock (frameLock)
             {
+                roundReadyMask = 0;
                 readyMask = 0;
                 nextFrame = 1;
                 buffered.Clear();
