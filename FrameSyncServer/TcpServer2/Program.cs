@@ -274,8 +274,12 @@ namespace TcpServer2
         // ---------------- 战斗结果 ----------------
         static void HandleBattleResult(Session session, byte[] body)
         {
+            if (session.UserId == 0) return;
+
             BattleResultReq req = new BattleResultReq();
             req.Read(body);
+
+            if (req.myName != session.UserName) return;
 
             Console.WriteLine("[战绩] " + req.myName + " vs " + req.enemyName
                 + " → " + (req.win == 1 ? "胜" : "负") + "（battle " + req.battleId + "）");

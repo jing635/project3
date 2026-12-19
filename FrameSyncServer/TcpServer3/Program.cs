@@ -333,10 +333,21 @@ namespace TcpServer3
                 nextMs += 1000.0 / 30;
                 double wait = nextMs - sw.Elapsed.TotalMilliseconds;
                 if (wait > 1) Thread.Sleep((int)wait);
-                else if (wait < -200) nextMs = sw.Elapsed.TotalMilliseconds;   // 落后太多，重对齐
+                else if (wait < -200) nextMs = sw.Elapsed.TotalMilliseconds;
 
                 tick++;
-                
+
+                // ① 出帧
+                Room[] snapshot;
+                lock (RoomLock) snapshot = new List<Room>(Rooms.Values).ToArray();
+
+                for (int i = 0; i < snapshot.Length; i++)
+                {
+                    try { snapshot[i].EmitFrame(); }
+                    catch (Exception e) { Console.WriteLine("[帧循环] 出帧出错：" + e.Message); }
+                }
+
+                // ② 每秒扫一次空房间
                 if (tick % 30 == 0) SweepRooms();
             }
         }
