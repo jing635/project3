@@ -85,20 +85,27 @@ namespace TcpServer3
         public Session[] SnapshotPlayers() { lock (playerLock) return Players.ToArray(); }
 
         /// <summary>加入房间；返回分配到的 PlayerIndex，已满返回 -1</summary>
-        public int AddPlayer(Session s)
+        /// <summary>
+        /// 加入房间。index 由大厅匹配时下发（0 = 左，1 = 右），被对方占了就取另一边。
+        /// 返回分配到的 PlayerIndex，已满返回 -1。
+        /// </summary>
+        public int AddPlayer(Session s, int wantIndex)
         {
             lock (playerLock)
             {
                 if (Players.Count >= 2) return -1;
+
                 int idx = (wantIndex == 0 || wantIndex == 1) ? wantIndex : Players.Count;
                 for (int i = 0; i < Players.Count; i++)
                 {
                     if (Players[i].PlayerIndex == idx) { idx = 1 - idx; break; }
                 }
+
                 s.PlayerIndex = idx;
                 Players.Add(s);
                 return s.PlayerIndex;
             }
+        }
 
         public void RemovePlayer(Session s) { lock (playerLock) Players.Remove(s); }
 
