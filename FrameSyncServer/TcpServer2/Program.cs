@@ -83,7 +83,8 @@ namespace TcpServer2
 
                     int msgId;
                     byte[] body;
-                    while (Frame.TryUnpack(buffer, ref len, out msgId, out body))
+                    bool fatal = false;
+                    while (Frame.TryUnpack(buffer, ref len, out msgId, out body, out fatal))
                     {
                         try
                         {

@@ -90,11 +90,15 @@ namespace TcpServer3
             lock (playerLock)
             {
                 if (Players.Count >= 2) return -1;
-                s.PlayerIndex = Players.Count;
+                int idx = (wantIndex == 0 || wantIndex == 1) ? wantIndex : Players.Count;
+                for (int i = 0; i < Players.Count; i++)
+                {
+                    if (Players[i].PlayerIndex == idx) { idx = 1 - idx; break; }
+                }
+                s.PlayerIndex = idx;
                 Players.Add(s);
                 return s.PlayerIndex;
             }
-        }
 
         public void RemovePlayer(Session s) { lock (playerLock) Players.Remove(s); }
 
@@ -488,7 +492,7 @@ namespace TcpServer3
             ChooseCharacterReq req = new ChooseCharacterReq();
             req.Read(body);
 
-            Session opponent = null;
+            bool bothIn = false;
             Room room;
             bool roomFull = false;
 
@@ -521,9 +525,9 @@ namespace TcpServer3
                     session.RoomId = req.roomId;
                     session.CharacterName1 = req.CharacterName1;
                     session.CharacterName2 = req.CharacterName2;
-                    if (room.AddPlayer(session) < 0) { roomFull = true; }
-
-                    if (room.PlayerCount == 2) opponent = room.FirstPlayer;
+                    // 边由大厅匹配时定好（0 左 / 1 右），战斗服只认这个
+                    if (room.AddPlayer(session, req.playerIndex) < 0) { roomFull = true; }
+                    if (room.PlayerCount == 2) bothIn = true;
                 }
             }
 
@@ -538,7 +542,7 @@ namespace TcpServer3
             Console.WriteLine("[房间 " + req.roomId + "] 玩家 " + req.userId + " 进入，角色 "
                 + req.CharacterName1 + "、" + req.CharacterName2 + "，当前 " + room.PlayerCount + " 人");
 
-            if (opponent == null)
+            if (!bothIn)
             {
                 Console.WriteLine("[房间 " + req.roomId + "] 等待对手选人…");
                 return;
@@ -548,9 +552,8 @@ namespace TcpServer3
 
             room.InitFrames();
 
-            // 关键：谁的 1/2 就发谁自己的角色，对面固定放 3/4
-            SendStart(opponent, room, session);
-            SendStart(session, room, opponent);
+            // 只发一份内容，两个人收到的完全一样 → 两边画面一致
+            SendStart(room);
         }
 
         static void LeaveRoom(Session session)
@@ -585,22 +588,39 @@ namespace TcpServer3
             }
         }
 
-        static void SendStart(Session to, Room room, Session enemy)
+        /// <summary>
+        /// 开局：给房间里两个人发同一份选人结果。
+        /// 1/2 = 左边（playerIndex 0）的首发/替补，3/4 = 右边（playerIndex 1）的首发/替补。
+        /// 两边收到的内容一模一样，所以两个客户端看到的是同一幅画面（不镜像）。
+        /// </summary>
+        static void SendStart(Room room)
         {
-            to.Send(new ChooseCharacterRes
+            Session left = null;
+            Session right = null;
+            foreach (Session s in room.SnapshotPlayers())
+            {
+                if (s.PlayerIndex == 0) left = s;
+                else if (s.PlayerIndex == 1) right = s;
+            }
+            if (left == null || right == null)
+            {
+                Console.WriteLine("[房间 " + room.RoomId + "] 两边的 playerIndex 没配齐，先不发开局");
+                return;
+            }
+            ChooseCharacterRes res = new ChooseCharacterRes
             {
                 roomId = room.RoomId,
-                playerIndex = to.PlayerIndex,
                 randomSeed = room.Seed,
-                CharacterName1 = to.CharacterName1,
-                CharacterName2 = to.CharacterName2,
-                CharacterName3 = enemy.CharacterName1,
-                CharacterName4 = enemy.CharacterName2
-            });
-
-            Console.WriteLine("[房间 " + room.RoomId + "] → 玩家 " + to.UserId
-                + "（index " + to.PlayerIndex + "） 我方 " + to.CharacterName1 + "/" + to.CharacterName2
-                + " 敌方 " + enemy.CharacterName1 + "/" + enemy.CharacterName2);
+                CharacterName1 = left.CharacterName1,
+                CharacterName2 = left.CharacterName2,
+                CharacterName3 = right.CharacterName1,
+                CharacterName4 = right.CharacterName2
+            };
+            left.Send(res);
+            right.Send(res);
+            Console.WriteLine("[房间 " + room.RoomId + "] 开局：左 " + left.UserId
+                + "（" + left.CharacterName1 + "/" + left.CharacterName2 + "） vs 右 " + right.UserId
+                + "（" + right.CharacterName1 + "/" + right.CharacterName2 + "）");
         }
     }
 }

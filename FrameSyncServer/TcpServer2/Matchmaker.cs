@@ -67,7 +67,7 @@ namespace TcpServer2
 
             System.Console.WriteLine("[匹配] 配对成功：房间 " + roomId + "，" + a.UserName + " vs " + b.UserName);
 
-            // 房间号交给双方，各发一次，注意"我方/对方"是反的
+            // 先进入队列的 a = playerIndex 0（画面左边），后进来的 b = 1（右边）
             a.Session.Send(new MatchRes
             {
                 code = MatchCode.Succeed,
@@ -75,6 +75,7 @@ namespace TcpServer2
                 ip = BattleIp,
                 port = BattlePort,
                 roomId = roomId,
+                playerIndex = 0,
                 enemyName = b.UserName
             });
 
@@ -85,6 +86,7 @@ namespace TcpServer2
                 ip = BattleIp,
                 port = BattlePort,
                 roomId = roomId,
+                playerIndex = 1,
                 enemyName = a.UserName
             });
         }
